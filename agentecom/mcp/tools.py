@@ -69,13 +69,15 @@ async def mcp_check_inventory_stock(skus: List[str]) -> Dict[str, Any]:
 async def mcp_create_checkout_session(
     items: List[Dict[str, Any]],
     idempotency_key: str,
-    ttl_minutes: int = 15
+    ttl_minutes: int = 15,
+    user_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Create isolated checkout staging session."""
     return await tool_create_checkout_session(
         items=items,
         idempotency_key=idempotency_key,
-        ttl_minutes=ttl_minutes
+        ttl_minutes=ttl_minutes,
+        user_id=user_id,
     )
 
 @fastmcp_server.tool(
@@ -85,13 +87,15 @@ async def mcp_create_checkout_session(
 async def mcp_confirm_checkout_order(
     session_id: str,
     idempotency_key: str,
-    customer_email: Optional[str] = "agent-user@example.com"
+    customer_email: Optional[str] = "agent-user@example.com",
+    user_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Finalize checkout session and convert into production order."""
     return await tool_confirm_checkout(
         session_id=session_id,
         idempotency_key=idempotency_key,
-        customer_email=customer_email
+        customer_email=customer_email,
+        user_id=user_id,
     )
 
 @fastmcp_server.tool(
@@ -101,46 +105,68 @@ async def mcp_confirm_checkout_order(
 async def mcp_get_order_history(
     order_number: Optional[str] = None,
     customer_email: Optional[str] = None,
-    limit: int = 10
+    limit: int = 10,
+    user_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Retrieve orders and purchase details."""
     return await tool_get_orders(
         order_number=order_number,
         customer_email=customer_email,
-        limit=limit
+        limit=limit,
+        user_id=user_id,
     )
 
 @fastmcp_server.tool(
     name="track_shipment",
     description="Check real-time package shipping and carrier delivery tracking events by order number."
 )
-async def mcp_track_shipment(order_number: str) -> Dict[str, Any]:
+async def mcp_track_shipment(order_number: str, user_id: Optional[str] = None) -> Dict[str, Any]:
     """Track shipment status, carrier, and transit milestones."""
-    return await tool_track_shipment(order_number=order_number)
+    return await tool_track_shipment(order_number=order_number, user_id=user_id)
 
 @fastmcp_server.tool(
     name="cancel_order",
     description="Cancel an active unshipped order, release reserved inventory, and issue an automatic refund."
 )
-async def mcp_cancel_order(order_number: str) -> Dict[str, Any]:
+async def mcp_cancel_order(order_number: str, user_id: Optional[str] = None) -> Dict[str, Any]:
     """Cancel order before shipping."""
-    return await tool_cancel_order(order_number=order_number)
+    return await tool_cancel_order(order_number=order_number, user_id=user_id)
 
 @fastmcp_server.tool(
     name="swap_order_item",
     description="Exchange an item in an existing order for a different SKU (e.g. changing shoe or sweater size/color)."
 )
-async def mcp_swap_order_item(order_number: str, old_sku: str, new_sku: str) -> Dict[str, Any]:
+async def mcp_swap_order_item(
+    order_number: str,
+    old_sku: str,
+    new_sku: str,
+    user_id: Optional[str] = None,
+) -> Dict[str, Any]:
     """Exchange line item in an order."""
-    return await tool_swap_order_item(order_number=order_number, old_sku=old_sku, new_sku=new_sku)
+    return await tool_swap_order_item(
+        order_number=order_number,
+        old_sku=old_sku,
+        new_sku=new_sku,
+        user_id=user_id,
+    )
 
 @fastmcp_server.tool(
     name="create_return_request",
     description="Initiate a return authorization for an item within the 30-day window and generate a prepaid shipping label."
 )
-async def mcp_create_return_request(order_number: str, sku: str, reason: str) -> Dict[str, Any]:
+async def mcp_create_return_request(
+    order_number: str,
+    sku: str,
+    reason: str,
+    user_id: Optional[str] = None,
+) -> Dict[str, Any]:
     """Create return request and generate RMA tracking code."""
-    return await tool_create_return_request(order_number=order_number, sku=sku, reason=reason)
+    return await tool_create_return_request(
+        order_number=order_number,
+        sku=sku,
+        reason=reason,
+        user_id=user_id,
+    )
 
 @fastmcp_server.tool(
     name="get_user_profile",

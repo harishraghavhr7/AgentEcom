@@ -42,3 +42,8 @@ async def test_float_and_non_int_top_k():
 
     dense_res = hybrid_engine.search_dense_only("sweater", top_k=5.0)
     assert len(dense_res) > 0
+
+@pytest.mark.asyncio
+async def test_search_rejects_unsupported_mode(async_client):
+    response = await async_client.get("/api/v1/search", params={"q": "sweater", "mode": "invalid"})
+    assert response.status_code == 422

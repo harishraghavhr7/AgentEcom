@@ -1,11 +1,32 @@
 # ==============================================================================
-# AgentEcom — Interactive AI Shopping Agent Terminal CLI
+# AgentEcom — Interactive AI Shopping Agent Terminal CLI (Hardened Multi-Stage)
 # ==============================================================================
-FROM python:3.11-slim AS base
+FROM python:3.11-slim AS builder
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    HF_HOME=/opt/hf_cache \
+    SENTENCE_TRANSFORMERS_HOME=/opt/hf_cache
+
+WORKDIR /build
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir --prefix=/install -r requirements.txt
+
+RUN PYTHONPATH=/install/lib/python3.11/site-packages \
+    python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2')"
+
+
+FROM python:3.11-slim AS runtime
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
-    PIP_NO_CACHE_DIR=1 \
+    HF_HOME=/opt/hf_cache \
+    SENTENCE_TRANSFORMERS_HOME=/opt/hf_cache \
     HF_HUB_OFFLINE=1 \
     TRANSFORMERS_OFFLINE=1 \
     DATABASE_URL=sqlite+aiosqlite:////app/data/agentecom.db \
@@ -13,19 +34,15 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
-# Install system dependencies
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential \
-    && rm -rf /var/lib/apt/lists/*
+RUN groupadd --system --gid 10001 agentecom \
+    && useradd --system --uid 10001 --gid agentecom --home-dir /app --shell /usr/sbin/nologin agentecom
 
-# Install Python requirements
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+COPY --from=builder /install /usr/local
+COPY --from=builder /opt/hf_cache /opt/hf_cache
+COPY --chown=agentecom:agentecom agentecom/ /app/agentecom/
 
-# Copy application source code
-COPY agentecom/ /app/agentecom/
+RUN mkdir -p /app/data && chown -R agentecom:agentecom /app/data && chmod -R a+rX /opt/hf_cache
 
-# Create persistent data directory for SQLite & embeddings
-RUN mkdir -p /app/data
+USER agentecom
 
 ENTRYPOINT ["python", "-m", "agentecom.agent_cli"]

@@ -18,9 +18,9 @@ from sqlalchemy import select, func, update, delete
 from sqlalchemy.orm import selectinload
 
 from agentecom.db.database import AsyncSessionLocal
-from agentecom.db.models import Product, Inventory, ProductEmbedding
+from agentecom.db.models import Product, Inventory, ProductEmbedding, utcnow_naive
 from agentecom.core.cache import cache
-from agentecom.search.worker import index_worker
+from agentecom.core.outbox import enqueue_outbox_event
 from agentecom.search.hybrid import hybrid_engine
 
 
@@ -105,33 +105,38 @@ class MerchantService:
                 reserved_count=0
             )
             session.add(inventory)
+
+            # Transactional outbox: persisted atomically in the SAME commit (zero dual-write loss)
+            enqueue_outbox_event(
+                db=session,
+                aggregate_type="product",
+                aggregate_id=sku,
+                event_type="product.created",
+                payload={
+                    "product_id": product.id,
+                    "sku": sku,
+                    "category": product.category,
+                    "price": product.price,
+                },
+            )
+            enqueue_outbox_event(
+                db=session,
+                aggregate_type="product",
+                aggregate_id=sku,
+                event_type="cache.invalidate",
+                payload={
+                    "skus": [sku],
+                    "categories": [product.category],
+                    "tags": ["gateway:categories_summary"],
+                },
+            )
             await session.commit()
             await session.refresh(product)
 
-            # Invalidate relevant caches
+            # Best-effort immediate local cache invalidation post-commit for read-your-writes
             await cache.invalidate_sku(sku)
             await cache.invalidate_category(product.category)
             await cache.invalidate_by_tag("gateway:categories_summary")
-
-            # Asynchronously index product for BM25 and Dense Vector search
-            try:
-                await index_worker.enqueue_job("INDEX_PRODUCT", {"product_id": product.id})
-            except Exception:
-                pass
-
-            # Update hybrid engine in-memory if initialized
-            if hybrid_engine.is_indexed:
-                new_doc = {
-                    "id": product.id,
-                    "sku": product.sku,
-                    "name": product.name,
-                    "description": product.description,
-                    "category": product.category,
-                    "price": product.price,
-                    "attributes_json": product.attributes_json
-                }
-                hybrid_engine.corpus_docs.append(new_doc)
-                hybrid_engine.bm25_retriever.build_index(hybrid_engine.corpus_docs)
 
             return {
                 "success": True,
@@ -177,22 +182,44 @@ class MerchantService:
             if data.is_active is not None:
                 product.is_active = bool(data.is_active)
 
-            product.updated_at = datetime.datetime.utcnow()
+            product.updated_at = utcnow_naive()
+            affected_cats = [product.category]
+            if old_category != product.category:
+                affected_cats.append(old_category)
+
+            # Transactional outbox: atomic with product update
+            enqueue_outbox_event(
+                db=session,
+                aggregate_type="product",
+                aggregate_id=sku_clean,
+                event_type="product.updated",
+                payload={
+                    "product_id": product.id,
+                    "sku": sku_clean,
+                    "category": product.category,
+                    "old_category": old_category,
+                    "price": product.price,
+                },
+            )
+            enqueue_outbox_event(
+                db=session,
+                aggregate_type="product",
+                aggregate_id=sku_clean,
+                event_type="cache.invalidate",
+                payload={
+                    "skus": [sku_clean],
+                    "categories": affected_cats,
+                    "tags": ["gateway:categories_summary"],
+                },
+            )
             await session.commit()
             await session.refresh(product)
 
-            # Invalidate cache
+            # Best-effort immediate local cache invalidation post-commit
             await cache.invalidate_sku(sku_clean)
-            if old_category != product.category:
-                await cache.invalidate_category(old_category)
-            await cache.invalidate_category(product.category)
+            for cat in affected_cats:
+                await cache.invalidate_category(cat)
             await cache.invalidate_by_tag("gateway:categories_summary")
-
-            # Trigger indexing
-            try:
-                await index_worker.enqueue_job("INDEX_PRODUCT", {"product_id": product.id})
-            except Exception:
-                pass
 
             stock_val = product.inventory.stock_count if product.inventory else 0
             available_val = product.inventory.available_count if product.inventory else 0
@@ -247,7 +274,28 @@ class MerchantService:
             else:
                 raise ValueError(f"Invalid mode '{mode}'. Use 'set' or 'adjust'.")
 
-            inv.updated_at = datetime.datetime.utcnow()
+            inv.updated_at = utcnow_naive()
+            enqueue_outbox_event(
+                db=session,
+                aggregate_type="inventory",
+                aggregate_id=sku_clean,
+                event_type="inventory.updated",
+                payload={
+                    "product_id": product.id,
+                    "sku": sku_clean,
+                    "previous_stock": old_stock,
+                    "current_stock": inv.stock_count,
+                    "mode": mode,
+                    "reason": reason,
+                },
+            )
+            enqueue_outbox_event(
+                db=session,
+                aggregate_type="inventory",
+                aggregate_id=sku_clean,
+                event_type="cache.invalidate",
+                payload={"skus": [sku_clean]},
+            )
             await session.commit()
             await session.refresh(inv)
 
@@ -403,29 +451,43 @@ class MerchantService:
             if not product:
                 raise KeyError(f"Product with SKU '{sku_clean}' not found.")
 
+            category = product.category
             if soft_delete:
                 product.is_active = False
-                product.updated_at = datetime.datetime.utcnow()
-                await session.commit()
+                product.updated_at = utcnow_naive()
                 msg = f"Product '{sku_clean}' deactivated (soft deleted)."
             else:
                 await session.delete(product)
-                await session.commit()
                 msg = f"Product '{sku_clean}' permanently removed from catalog."
 
+            # Transactional outbox: atomic with soft/hard delete
+            enqueue_outbox_event(
+                db=session,
+                aggregate_type="product",
+                aggregate_id=sku_clean,
+                event_type="product.deleted",
+                payload={
+                    "sku": sku_clean,
+                    "category": category,
+                    "soft_delete": soft_delete,
+                },
+            )
+            enqueue_outbox_event(
+                db=session,
+                aggregate_type="product",
+                aggregate_id=sku_clean,
+                event_type="cache.invalidate",
+                payload={
+                    "skus": [sku_clean],
+                    "categories": [category],
+                    "tags": ["gateway:categories_summary"],
+                },
+            )
+            await session.commit()
+
             await cache.invalidate_sku(sku_clean)
-            await cache.invalidate_category(product.category)
+            await cache.invalidate_category(category)
             await cache.invalidate_by_tag("gateway:categories_summary")
-
-            try:
-                await index_worker.enqueue_job("DELETE_PRODUCT", {"sku": sku_clean})
-            except Exception:
-                pass
-
-            # Update in-memory corpus if needed
-            if hybrid_engine.is_indexed:
-                hybrid_engine.corpus_docs = [d for d in hybrid_engine.corpus_docs if d.get("sku") != sku_clean]
-                hybrid_engine.bm25_retriever.build_index(hybrid_engine.corpus_docs)
 
             return {
                 "success": True,

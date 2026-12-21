@@ -1,0 +1,65 @@
+groups:
+  - name: agentecom_event_driven_alerts
+    rules:
+      - alert: AgentEcomOutboxBacklogHigh
+        expr: agentecom_outbox_pending_count > 100
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Transactional outbox backlog exceeds 100 events"
+          description: "{{ $labels.service }} has {{ $value }} pending outbox events for >5m."
+
+      - alert: AgentEcomOutboxEventStalled
+        expr: agentecom_outbox_oldest_pending_age_seconds > 300
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Oldest pending outbox event older than 5 minutes"
+          description: "Outbox relay on {{ $labels.service }} is stalled (oldest event age: {{ $value }}s)."
+
+      - alert: AgentEcomRabbitMQDLQNonEmpty
+        expr: agentecom_rabbitmq_dlq_messages > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Poison job landed in RabbitMQ DLQ {{ $labels.queue }}"
+          description: "Queue {{ $labels.queue }} contains {{ $value }} dead-lettered messages. Inspect and replay via python -m agentecom.ops.replay_dlq."
+
+      - alert: AgentEcomKafkaConsumerLagHigh
+        expr: agentecom_kafka_consumer_lag > 500
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Kafka consumer lag high on {{ $labels.topic }} ({{ $labels.group }})"
+          description: "Consumer group {{ $labels.group }} lags by {{ $value }} messages."
+
+      - alert: AgentEcomRedisLatencyHigh
+        expr: agentecom_redis_latency_ms > 50
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Redis latency elevated (>50ms)"
+          description: "Last observed Redis RTT on {{ $labels.service }} is {{ $value }}ms."
+
+      - alert: AgentEcomRedisHitRatioLow
+        expr: agentecom_redis_hit_ratio < 0.5 and (agentecom_cache_hits_total + agentecom_cache_misses_total) > 100
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Redis / cache hit ratio below 50%"
+          description: "Hit ratio on {{ $labels.service }} dropped to {{ $value }}."
+
+      - alert: AgentEcomCircuitBreakerOpen
+        expr: agentecom_circuit_breaker_state == 1
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Circuit breaker open for {{ $labels.target }}"
+          description: "Upstream dependency {{ $labels.target }} breaker is OPEN on {{ $labels.service }}."

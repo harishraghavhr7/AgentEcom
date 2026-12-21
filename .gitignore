@@ -40,3 +40,6 @@ $RECYCLE.BIN/
 
 # Logs
 *.log
+
+# Impeccable Engine Cache
+.impeccable/

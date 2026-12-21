@@ -14,10 +14,23 @@ import asyncio
 import logging
 from typing import Dict, Any, List, Optional, Callable, Awaitable, Union, get_type_hints
 from pydantic import BaseModel
-from fastapi import FastAPI, Request, APIRouter, HTTPException
+from fastapi import Depends, FastAPI, Request, APIRouter, HTTPException
 from fastapi.responses import StreamingResponse, JSONResponse
+from agentecom.core.auth import AuthPrincipal, require_mcp_auth
 
 logger = logging.getLogger("agentecom.mcp")
+
+USER_SCOPED_TOOLS = frozenset({
+    "create_checkout_session",
+    "confirm_checkout_order",
+    "get_order_history",
+    "track_shipment",
+    "cancel_order",
+    "swap_order_item",
+    "create_return_request",
+    "get_user_profile",
+    "update_user_profile",
+})
 
 class MCPToolDefinition(BaseModel):
     name: str
@@ -178,16 +191,26 @@ class FastMCPServer:
     # 2. Execution & Query APIs
     # --------------------------------------------------------------------------
 
-    async def call_tool(self, name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
-        """Execute a registered tool directly with given arguments."""
+    async def call_tool(
+        self,
+        name: str,
+        arguments: Dict[str, Any],
+        user_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Execute a registered tool directly with optional server-enforced user_id."""
         if name not in self._tools:
             raise KeyError(f"Tool '{name}' not found on FastMCP Server.")
         func = self._tools[name]
+        call_args = dict(arguments or {})
+        if user_id and name in USER_SCOPED_TOOLS:
+            sig = inspect.signature(func)
+            if "user_id" in sig.parameters:
+                call_args["user_id"] = user_id
         try:
             if inspect.iscoroutinefunction(func):
-                result = await func(**arguments)
+                result = await func(**call_args)
             else:
-                result = func(**arguments)
+                result = func(**call_args)
             return result
         except Exception as e:
             logger.exception(f"Error executing tool {name}: {e}")
@@ -220,7 +243,7 @@ class FastMCPServer:
             logger.exception(f"Error rendering prompt {name}: {e}")
             raise
 
-    async def read_resource(self, uri: str) -> Dict[str, Any]:
+    async def read_resource(self, uri: str, user_id: Optional[str] = None) -> Dict[str, Any]:
         """Read a registered resource by URI (exact or pattern match)."""
         func = self._resources.get(uri)
         matched_args = {}
@@ -233,7 +256,7 @@ class FastMCPServer:
                     prefix = pattern_uri.split("{")[0]
                     suffix = pattern_uri.split("}")[1] if len(pattern_uri.split("}")) > 1 else ""
                     if uri.startswith(prefix) and (not suffix or uri.endswith(suffix)):
-                        param_name = pattern_uri[len(prefix):pattern_uri.find("}")]
+                        param_name = pattern_uri[len(prefix) + 1:pattern_uri.find("}")]
                         param_val = uri[len(prefix):len(uri)-len(suffix) if suffix else None]
                         matched_args[param_name] = param_val
                         func = handler
@@ -241,6 +264,11 @@ class FastMCPServer:
 
         if not func:
             raise KeyError(f"Resource '{uri}' not found on FastMCP Server.")
+
+        if user_id:
+            sig = inspect.signature(func)
+            if "user_id" in sig.parameters:
+                matched_args["user_id"] = user_id
 
         try:
             if inspect.iscoroutinefunction(func):
@@ -268,11 +296,20 @@ class FastMCPServer:
     # 3. Model Context Protocol JSON-RPC 2.0 Handler
     # --------------------------------------------------------------------------
 
-    async def handle_jsonrpc(self, request_data: Dict[str, Any]) -> Dict[str, Any]:
+    async def handle_jsonrpc(
+        self,
+        request_data: Dict[str, Any],
+        principal: Optional[AuthPrincipal] = None,
+    ) -> Dict[str, Any]:
         """
         Processes standard JSON-RPC 2.0 MCP requests:
         initialize, tools/list, tools/call, prompts/list, prompts/get, resources/list, resources/read.
         """
+        # Enforce verified user_id ownership for non-privileged callers
+        enforced_user_id: Optional[str] = None
+        if principal is not None and not principal.is_privileged:
+            enforced_user_id = principal.user_id
+
         req_id = request_data.get("id")
         method = request_data.get("method")
         params = request_data.get("params", {}) or {}
@@ -326,19 +363,23 @@ class FastMCPServer:
 
         if method == "tools/call":
             tool_name = params.get("name")
-            arguments = params.get("arguments", {})
+            arguments = params.get("arguments", {}) or {}
             if not tool_name or tool_name not in self._tools:
                 return error_resp(-32602, f"Tool '{tool_name}' not found")
+            # Overwrite any client-supplied user_id for non-privileged callers
+            if not isinstance(arguments, dict):
+                return error_resp(-32602, "Tool 'arguments' must be an object")
             try:
-                res = await self.call_tool(tool_name, arguments)
+                res = await self.call_tool(tool_name, arguments, user_id=enforced_user_id)
                 text_content = json.dumps(res, indent=2) if isinstance(res, (dict, list)) else str(res)
                 return success_resp({
                     "content": [{"type": "text", "text": text_content}],
                     "isError": False
                 })
-            except Exception as e:
+            except Exception:
+                logger.exception(f"JSON-RPC tools/call failed for '{tool_name}'")
                 return success_resp({
-                    "content": [{"type": "text", "text": f"Error: {str(e)}"}],
+                    "content": [{"type": "text", "text": "Error: Tool execution failed."}],
                     "isError": True
                 })
 
@@ -355,8 +396,9 @@ class FastMCPServer:
             try:
                 rendered = await self.get_prompt(prompt_name, arguments)
                 return success_resp(rendered)
-            except Exception as e:
-                return error_resp(-32000, f"Prompt render failure: {str(e)}")
+            except Exception:
+                logger.exception(f"JSON-RPC prompts/get failed for '{prompt_name}'")
+                return error_resp(-32000, "Prompt render failure.")
 
         # 5. Resources
         if method == "resources/list":
@@ -368,12 +410,13 @@ class FastMCPServer:
             if not uri:
                 return error_resp(-32602, "Resource 'uri' parameter is required")
             try:
-                content = await self.read_resource(uri)
+                content = await self.read_resource(uri, user_id=enforced_user_id)
                 return success_resp(content)
             except KeyError:
                 return error_resp(-32002, f"Resource URI '{uri}' not found")
-            except Exception as e:
-                return error_resp(-32000, f"Resource read failure: {str(e)}")
+            except Exception:
+                logger.exception(f"JSON-RPC resources/read failed for '{uri}'")
+                return error_resp(-32000, "Resource read failure.")
 
         return error_resp(-32601, f"Method '{method}' not implemented")
 
@@ -406,41 +449,109 @@ class FastMCPServer:
             }
 
         @router.post("/rpc")
-        async def json_rpc_handler(request: Request):
+        async def json_rpc_handler(
+            request: Request,
+            principal: AuthPrincipal = Depends(require_mcp_auth),
+        ):
             try:
                 body = await request.json()
             except Exception:
                 raise HTTPException(status_code=400, detail="Invalid JSON payload")
-            response = await self.handle_jsonrpc(body)
+            response = await self.handle_jsonrpc(body, principal=principal)
             return JSONResponse(content=response)
 
         @router.get("/sse")
-        async def sse_endpoint(request: Request):
+        async def sse_endpoint(
+            request: Request,
+            principal: AuthPrincipal = Depends(require_mcp_auth),
+        ):
             """
             MCP standard SSE transport connection.
-            Emits an initial endpoint notification so the client knows where to POST messages.
+            Uses a bounded in-memory queue plus DB-backed fallback polling so `/messages`
+            can route responses across multiple replicas behind a load balancer.
             """
             import uuid
             session_id = f"mcp_sess_{uuid.uuid4().hex[:12]}"
-            queue: asyncio.Queue = asyncio.Queue()
+            queue: asyncio.Queue = asyncio.Queue(maxsize=100)
             self._active_sse_queues[session_id] = queue
 
-            async def event_generator():
+            async def _drain_remote_messages():
+                if not getattr(__import__("agentecom.config", fromlist=["settings"]).settings, "LEGACY_POLLING_ENABLED", True):
+                    return []
                 try:
-                    # Initial endpoint event per MCP SSE spec
+                    from sqlalchemy import select, update
+                    from agentecom.db.database import AsyncSessionLocal
+                    from agentecom.db.models import MCPSSEMessage
+                    async with AsyncSessionLocal() as db:
+                        rows = (
+                            await db.execute(
+                                select(MCPSSEMessage)
+                                .where(MCPSSEMessage.session_id == session_id, MCPSSEMessage.delivered == False)
+                                .order_by(MCPSSEMessage.id.asc())
+                                .limit(20)
+                            )
+                        ).scalars().all()
+                        out = []
+                        if rows:
+                            ids = [r.id for r in rows]
+                            for r in rows:
+                                out.append(json.loads(r.payload_json))
+                            await db.execute(
+                                update(MCPSSEMessage)
+                                .where(MCPSSEMessage.id.in_(ids))
+                                .values(delivered=True)
+                            )
+                            await db.commit()
+                        return out
+                except Exception:
+                    return []
+
+            async def event_generator():
+                pubsub = None
+                if getattr(__import__("agentecom.config", fromlist=["settings"]).settings, "SSE_BACKEND", "memory_db") == "redis":
+                    from agentecom.core.redis_client import get_redis_client
+                    r = await get_redis_client()
+                    if r is not None:
+                        try:
+                            pubsub = r.pubsub()
+                            await pubsub.subscribe(f"mcp:sse:{session_id}")
+                        except Exception:
+                            pubsub = None
+                try:
                     endpoint_uri = f"{prefix}/messages?sessionId={session_id}"
                     yield f"event: endpoint\ndata: {endpoint_uri}\n\n"
 
                     while True:
                         if await request.is_disconnected():
                             break
+                        if pubsub is not None:
+                            try:
+                                pmsg = await pubsub.get_message(ignore_subscribe_messages=True, timeout=0.5)
+                                if pmsg and pmsg.get("data"):
+                                    yield f"event: message\ndata: {pmsg['data']}\n\n"
+                                    continue
+                            except Exception:
+                                pubsub = None
                         try:
-                            msg = await asyncio.wait_for(queue.get(), timeout=15.0)
+                            msg = await asyncio.wait_for(queue.get(), timeout=1.0 if pubsub is None else 0.1)
                             yield f"event: message\ndata: {json.dumps(msg)}\n\n"
                         except asyncio.TimeoutError:
-                            # Keep-alive comment
-                            yield ": keep-alive\n\n"
+                            if pubsub is None:
+                                remote_msgs = await _drain_remote_messages()
+                                if remote_msgs:
+                                    for rmsg in remote_msgs:
+                                        yield f"event: message\ndata: {json.dumps(rmsg)}\n\n"
+                                else:
+                                    yield ": keep-alive\n\n"
+                            else:
+                                yield ": keep-alive\n\n"
                 finally:
+                    if pubsub is not None:
+                        try:
+                            await pubsub.unsubscribe(f"mcp:sse:{session_id}")
+                            await pubsub.aclose()
+                        except Exception:
+                            pass
                     self._active_sse_queues.pop(session_id, None)
 
             return StreamingResponse(
@@ -454,31 +565,69 @@ class FastMCPServer:
             )
 
         @router.post("/messages")
-        async def post_message(request: Request, sessionId: Optional[str] = None):
+        async def post_message(
+            request: Request,
+            sessionId: Optional[str] = None,
+            principal: AuthPrincipal = Depends(require_mcp_auth),
+        ):
             try:
                 payload = await request.json()
             except Exception:
                 raise HTTPException(status_code=400, detail="Invalid JSON payload")
 
-            response = await self.handle_jsonrpc(payload)
+            response = await self.handle_jsonrpc(payload, principal=principal)
 
-            # If sessionId is connected via SSE, dispatch response to their queue
+            # Fast path: deliver locally if this replica owns the SSE connection
             if sessionId and sessionId in self._active_sse_queues:
-                await self._active_sse_queues[sessionId].put(response)
+                q = self._active_sse_queues[sessionId]
+                try:
+                    q.put_nowait(response)
+                except asyncio.QueueFull:
+                    logger.warning(f"SSE queue full for session {sessionId}; dropping oldest message.")
+                    try:
+                        q.get_nowait()
+                    except asyncio.QueueEmpty:
+                        pass
+                    q.put_nowait(response)
                 return JSONResponse({"status": "accepted"})
+
+            # Cross-replica Redis Pub/Sub path (zero DB polling when SSE_BACKEND=redis)
+            if sessionId:
+                from agentecom.config import settings
+                if getattr(settings, "SSE_BACKEND", "memory_db") == "redis":
+                    from agentecom.core.redis_client import get_redis_client
+                    r = await get_redis_client()
+                    if r is not None:
+                        try:
+                            await r.publish(f"mcp:sse:{sessionId}", json.dumps(response))
+                            return JSONResponse({"status": "accepted"})
+                        except Exception:
+                            logger.debug(f"Redis Pub/Sub SSE publish failed for {sessionId}; falling back to DB")
+
+            # Cross-replica DB fallback inbox (legacy polling; retired in Phase 5)
+            if sessionId and getattr(__import__("agentecom.config", fromlist=["settings"]).settings, "LEGACY_POLLING_ENABLED", True):
+                try:
+                    from agentecom.db.database import AsyncSessionLocal
+                    from agentecom.db.models import MCPSSEMessage
+                    async with AsyncSessionLocal() as db:
+                        db.add(MCPSSEMessage(session_id=sessionId, payload_json=json.dumps(response)))
+                        await db.commit()
+                    return JSONResponse({"status": "accepted"})
+                except Exception:
+                    logger.debug(f"Could not persist cross-replica SSE message for {sessionId}")
 
             # Direct response if stateless
             return JSONResponse(response)
 
-        @router.get("/tools")
+        @router.get("/tools", dependencies=[Depends(require_mcp_auth)])
         async def list_tools():
             return {"tools": [t.model_dump() for t in self._tool_definitions.values()]}
 
-        @router.get("/prompts")
+        @router.get("/prompts", dependencies=[Depends(require_mcp_auth)])
         async def list_prompts():
             return {"prompts": [p.model_dump() for p in self._prompt_definitions.values()]}
 
-        @router.get("/resources")
+        @router.get("/resources", dependencies=[Depends(require_mcp_auth)])
         async def list_resources():
             return {"resources": [r.model_dump() for r in self._resource_definitions.values()]}
 
@@ -509,10 +658,11 @@ class FastMCPServer:
                 resp = await self.handle_jsonrpc(req)
                 writer.write((json.dumps(resp) + "\n").encode("utf-8"))
                 await writer.drain()
-            except Exception as e:
+            except Exception:
+                logger.exception("Error processing stdio JSON-RPC request")
                 err = {
                     "jsonrpc": "2.0",
-                    "error": {"code": -32603, "message": str(e)},
+                    "error": {"code": -32603, "message": "Internal server error"},
                     "id": None
                 }
                 writer.write((json.dumps(err) + "\n").encode("utf-8"))

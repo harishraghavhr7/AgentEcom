@@ -116,12 +116,13 @@ async def test_merchant_store_metrics(test_db_session):
 
 
 @pytest.mark.asyncio
-async def test_merchant_fastapi_endpoints(async_client: AsyncClient, test_db_session):
+async def test_merchant_fastapi_endpoints(async_client: AsyncClient, test_db_session, merchant_headers):
     """Test REST API routes at /api/v1/merchant."""
     # 1. Create product via API
     new_sku = "SKU-API-NEW-99"
     create_res = await async_client.post(
         "/api/v1/merchant/products",
+        headers=merchant_headers,
         json={
             "sku": new_sku,
             "name": "Bluetooth Wireless Noise Cancelling Headphones",
@@ -138,20 +139,21 @@ async def test_merchant_fastapi_endpoints(async_client: AsyncClient, test_db_ses
     assert created_data["product"]["sku"] == new_sku
 
     # 2. Get product via API
-    get_res = await async_client.get(f"/api/v1/merchant/products/{new_sku}")
+    get_res = await async_client.get(f"/api/v1/merchant/products/{new_sku}", headers=merchant_headers)
     assert get_res.status_code == 200
     assert get_res.json()["name"] == "Bluetooth Wireless Noise Cancelling Headphones"
 
     # 3. Adjust stock via API
     stock_res = await async_client.post(
         f"/api/v1/merchant/products/{new_sku}/stock",
+        headers=merchant_headers,
         json={"quantity": 10, "mode": "adjust", "reason": "Restock shipment"}
     )
     assert stock_res.status_code == 200
     assert stock_res.json()["current_stock"] == 40
 
     # 4. Get store metrics via API
-    m_res = await async_client.get("/api/v1/merchant/metrics")
+    m_res = await async_client.get("/api/v1/merchant/metrics", headers=merchant_headers)
     assert m_res.status_code == 200
     metrics_data = m_res.json()
     assert metrics_data["total_products"] >= 1

@@ -29,39 +29,21 @@ class DatabaseGateway:
 
     @staticmethod
     async def get_database_schema() -> Dict[str, Any]:
-        """Introspects and returns database schema metadata."""
-        return {
-            "tables": {
-                "products": {
-                    "description": "Storefront product catalog with pricing and attributes",
-                    "columns": ["id", "sku", "name", "description", "category", "price", "is_active", "attributes_json", "created_at"]
-                },
-                "inventory": {
-                    "description": "Real-time stock counts and reservations",
-                    "columns": ["id", "product_id", "stock_count", "reserved_count", "available_count", "last_updated"]
-                },
-                "checkout_sessions": {
-                    "description": "Short-TTL isolated checkout staging sessions (prevents cart pollution)",
-                    "columns": ["id", "idempotency_key", "cart_json", "status", "total_amount", "created_at", "expires_at"]
-                },
-                "orders": {
-                    "description": "Confirmed production orders",
-                    "columns": ["id", "order_number", "idempotency_key", "checkout_session_id", "status", "total_amount", "items_json", "customer_email", "created_at"]
-                },
-                "shipment_tracking": {
-                    "description": "Fulfillment and delivery tracking events",
-                    "columns": ["id", "order_number", "carrier", "tracking_number", "status", "current_location", "events_json"]
-                },
-                "return_requests": {
-                    "description": "Returns, replacements, and refunds",
-                    "columns": ["id", "return_id", "order_number", "sku", "reason", "status", "created_at"]
-                },
-                "user_profiles": {
-                    "description": "Shopper personas, preferences, and saved addresses",
-                    "columns": ["id", "user_id", "preferred_size", "favorite_categories_json", "shipping_address_json"]
-                }
+        """Introspects and returns live database schema metadata directly from SQLAlchemy ORM models."""
+        from agentecom.db.database import Base
+        # Ensure all models are registered in Base.metadata
+        from agentecom.db import models as _models  # noqa: F401
+
+        tables: Dict[str, Dict[str, Any]] = {}
+        for table_name, table in sorted(Base.metadata.tables.items()):
+            tables[table_name] = {
+                "columns": [col.name for col in table.columns],
+                "primary_keys": [col.name for col in table.primary_key.columns],
+                "foreign_keys": [
+                    f"{fk.parent.name} -> {fk.target_fullname}" for fk in table.foreign_keys
+                ],
             }
-        }
+        return {"tables": tables}
 
     @staticmethod
     async def get_categories_summary() -> List[Dict[str, Any]]:
@@ -122,16 +104,18 @@ class DatabaseGateway:
             return featured
 
     @staticmethod
-    async def get_order_resource(order_number: str) -> Dict[str, Any]:
-        """Fetches full order snapshot including shipment and return status."""
+    async def get_order_resource(order_number: str, user_id: Optional[str] = None) -> Dict[str, Any]:
+        """Fetches full order snapshot including shipment and return status with ownership enforcement."""
         ord_clean = order_number.strip().upper()
         async with AsyncSessionLocal() as db:
             stmt = select(Order).where(Order.order_number == ord_clean)
+            if user_id:
+                stmt = stmt.where(Order.user_id == user_id)
             res = await db.execute(stmt)
             order = res.scalar_one_or_none()
 
             if not order:
-                return {"error": f"Order {ord_clean} not found", "status_code": 404}
+                return {"error": f"Order {ord_clean} not found or not authorized", "status_code": 404}
 
             items = []
             if order.items_json:
@@ -206,5 +190,5 @@ def resource_store_policies():
     return DatabaseGateway.get_store_policies()
 
 @fastmcp_server.resource("orders://{order_number}", name="Order Details", description="Live order lookup with items and shipment tracking")
-async def resource_order_details(order_number: str):
-    return await DatabaseGateway.get_order_resource(order_number)
+async def resource_order_details(order_number: str, user_id: Optional[str] = None):
+    return await DatabaseGateway.get_order_resource(order_number, user_id=user_id)
