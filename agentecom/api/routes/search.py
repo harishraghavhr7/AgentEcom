@@ -1,4 +1,4 @@
-from typing import Optional
+from typing import Literal, Optional
 from fastapi import APIRouter, Query
 from agentecom.tools.commerce import tool_search_products
 from agentecom.search.hybrid import hybrid_engine
@@ -12,7 +12,7 @@ async def search_catalog(
     min_price: Optional[float] = Query(None, ge=0, description="Minimum price filter"),
     max_price: Optional[float] = Query(None, ge=0, description="Maximum price filter"),
     limit: int = Query(5, ge=1, le=50, description="Number of results"),
-    mode: str = Query("hybrid", enum=["hybrid", "bm25", "dense"], description="Retrieval mode")
+    mode: Literal["hybrid", "bm25", "dense"] = Query("hybrid", description="Retrieval mode")
 ):
     """
     Search product catalog with Hybrid Search (BM25 + Dense + RRF) or isolated modes for eval.
