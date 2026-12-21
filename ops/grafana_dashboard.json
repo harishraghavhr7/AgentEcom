@@ -1,0 +1,82 @@
+{
+  "title": "AgentEcom — Event-Driven & Production Health",
+  "uid": "agentecom-phase5",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "15s",
+  "panels": [
+    {
+      "id": 1,
+      "title": "Outbox Pending Count",
+      "type": "timeseries",
+      "gridPos": { "h": 7, "w": 8, "x": 0, "y": 0 },
+      "targets": [
+        { "expr": "agentecom_outbox_pending_count", "legendFormat": "{{service}}" }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Oldest Pending Outbox Event Age (s)",
+      "type": "timeseries",
+      "gridPos": { "h": 7, "w": 8, "x": 8, "y": 0 },
+      "targets": [
+        { "expr": "agentecom_outbox_oldest_pending_age_seconds", "legendFormat": "{{service}}" }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "RabbitMQ Dead-Letter Queue Depth",
+      "type": "timeseries",
+      "gridPos": { "h": 7, "w": 8, "x": 16, "y": 0 },
+      "targets": [
+        { "expr": "agentecom_rabbitmq_dlq_messages", "legendFormat": "{{queue}}" }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Kafka Consumer Lag",
+      "type": "timeseries",
+      "gridPos": { "h": 7, "w": 8, "x": 0, "y": 7 },
+      "targets": [
+        { "expr": "agentecom_kafka_consumer_lag", "legendFormat": "{{topic}} / {{group}}" }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Redis Latency (ms)",
+      "type": "timeseries",
+      "gridPos": { "h": 7, "w": 8, "x": 8, "y": 7 },
+      "targets": [
+        { "expr": "agentecom_redis_latency_ms", "legendFormat": "{{service}}" }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Redis / Cache Hit Ratio",
+      "type": "gauge",
+      "gridPos": { "h": 7, "w": 8, "x": 16, "y": 7 },
+      "fieldConfig": { "defaults": { "min": 0, "max": 1, "unit": "percentunit" } },
+      "targets": [
+        { "expr": "agentecom_redis_hit_ratio", "legendFormat": "{{service}}" }
+      ]
+    },
+    {
+      "id": 7,
+      "title": "Circuit Breaker States (0=closed, 1=open, 2=half_open)",
+      "type": "stat",
+      "gridPos": { "h": 6, "w": 12, "x": 0, "y": 14 },
+      "targets": [
+        { "expr": "agentecom_circuit_breaker_state", "legendFormat": "{{target}}" }
+      ]
+    },
+    {
+      "id": 8,
+      "title": "HTTP Request Rate (req/s)",
+      "type": "timeseries",
+      "gridPos": { "h": 6, "w": 12, "x": 12, "y": 14 },
+      "targets": [
+        { "expr": "sum by (service, status) (rate(agentecom_http_requests_total[1m]))", "legendFormat": "{{service}} {{status}}" }
+      ]
+    }
+  ]
+}

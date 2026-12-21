@@ -10,11 +10,15 @@ Supported Providers:
 
 import os
 import json
+import time
 import uuid
 import logging
-from typing import Dict, Any, List, Optional, Sequence
+from typing import Dict, Any, List, Optional, Sequence, Tuple
 import httpx
 from pydantic import Field
+
+from agentecom.core.http_client import get_async_http_client, get_sync_http_client
+from agentecom.core.resilience import get_circuit_breaker, CircuitOpenError
 
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import (
@@ -193,17 +197,17 @@ class ChatOpenRouter(BaseChatModel):
         }
 
         url = f"{self.base_url.rstrip('/')}/chat/completions"
-        async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
-            resp = await client.post(url, headers=headers, json=payload)
-            if resp.status_code >= 400:
-                err_text = resp.text
-                try:
-                    err_json = resp.json()
-                    err_text = err_json.get("error", {}).get("message", err_text)
-                except Exception:
-                    pass
-                raise RuntimeError(f"OpenRouter API error ({resp.status_code}): {err_text}")
-            data = resp.json()
+        client = get_async_http_client(timeout=self.timeout_seconds)
+        resp = await client.post(url, headers=headers, json=payload)
+        if resp.status_code >= 400:
+            err_text = resp.text
+            try:
+                err_json = resp.json()
+                err_text = err_json.get("error", {}).get("message", err_text)
+            except Exception:
+                pass
+            raise RuntimeError(f"OpenRouter API error ({resp.status_code}): {err_text}")
+        data = resp.json()
 
         choices = data.get("choices", [])
         if not choices:
@@ -365,23 +369,23 @@ class ChatGemini(BaseChatModel):
         if clean_model.startswith("models/"):
             clean_model = clean_model[len("models/"):]
 
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{clean_model}:generateContent?key={self.api_key}"
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{clean_model}:generateContent"
         headers = {
             "Content-Type": "application/json",
             "x-goog-api-key": self.api_key
         }
 
-        async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
-            resp = await client.post(url, headers=headers, json=payload)
-            if resp.status_code >= 400:
-                err_text = resp.text
-                try:
-                    err_json = resp.json()
-                    err_text = err_json.get("error", {}).get("message", err_text)
-                except Exception:
-                    pass
-                raise RuntimeError(f"Gemini API error ({resp.status_code}): {err_text}")
-            data = resp.json()
+        client = get_async_http_client(timeout=self.timeout_seconds)
+        resp = await client.post(url, headers=headers, json=payload)
+        if resp.status_code >= 400:
+            err_text = resp.text
+            try:
+                err_json = resp.json()
+                err_text = err_json.get("error", {}).get("message", err_text)
+            except Exception:
+                pass
+            raise RuntimeError(f"Gemini API error ({resp.status_code}): {err_text}")
+        data = resp.json()
 
         candidates = data.get("candidates", [])
         if not candidates:
@@ -410,35 +414,89 @@ class ChatGemini(BaseChatModel):
 # 4. Ollama Model Resolver
 # ==============================================================================
 
+_ollama_model_cache: Dict[Tuple[str, str], Tuple[float, str]] = {}
+_OLLAMA_CACHE_TTL_SECONDS = 30.0
+
+
+def _pick_ollama_model(target: str, installed_full: List[str]) -> str:
+    installed_short = [m.split(":")[0] for m in installed_full]
+    for name in installed_full:
+        if name == target or name.startswith(f"{target}:"):
+            return name
+    for name in installed_short:
+        if name == target:
+            return target
+    for candidate in ("llama3.2", "llama3.1", "mistral", "qwen2.5", "llama3"):
+        for full_name in installed_full:
+            if candidate in full_name.lower():
+                return full_name
+    return installed_full[0] if installed_full else target
+
+
 def resolve_ollama_model(preferred_model: Optional[str], base_url: str) -> str:
-    """Checks if preferred_model is installed in Ollama; falls back to an available model."""
+    """Checks if preferred_model is installed in Ollama using pooled httpx.Client + TTL cache."""
     target = preferred_model or getattr(settings, "OLLAMA_MODEL_NAME", "llama3.2")
+    clean_url = base_url.rstrip("/")
+    cache_key = (clean_url, target)
+    now = time.monotonic()
+    cached = _ollama_model_cache.get(cache_key)
+    if cached and (now - cached[0]) < _OLLAMA_CACHE_TTL_SECONDS:
+        return cached[1]
+
+    resolved = target
     try:
-        import urllib.request
-        clean_url = base_url.rstrip("/")
-        req = urllib.request.Request(f"{clean_url}/api/tags", headers={"User-Agent": "AgentEcom"})
-        with urllib.request.urlopen(req, timeout=1.5) as resp:
-            data = json.loads(resp.read().decode())
+        client = get_sync_http_client(timeout=1.5)
+        resp = client.get(f"{clean_url}/api/tags", headers={"User-Agent": "AgentEcom"})
+        if resp.status_code == 200:
+            data = resp.json()
             installed_full = [m.get("name", "") for m in data.get("models", [])]
-            installed_short = [m.split(":")[0] for m in installed_full]
-
-            for name in installed_full:
-                if name == target or name.startswith(f"{target}:"):
-                    return name
-            for name in installed_short:
-                if name == target:
-                    return target
-
-            for candidate in ["llama3.2", "llama3.1", "mistral", "qwen2.5", "llama3"]:
-                for full_name in installed_full:
-                    if candidate in full_name.lower():
-                        return full_name
-
-            if installed_full:
-                return installed_full[0]
+            resolved = _pick_ollama_model(target, installed_full)
     except Exception:
         pass
-    return target
+    _ollama_model_cache[cache_key] = (now, resolved)
+    return resolved
+
+
+async def resolve_ollama_model_async(preferred_model: Optional[str], base_url: str) -> str:
+    """Non-blocking Ollama model discovery using shared Redis cache (EX=30) + pooled httpx.AsyncClient."""
+    target = preferred_model or getattr(settings, "OLLAMA_MODEL_NAME", "llama3.2")
+    clean_url = base_url.rstrip("/")
+    ttl = float(getattr(settings, "OLLAMA_CACHE_TTL_SECONDS", _OLLAMA_CACHE_TTL_SECONDS))
+    redis_key = f"ollama:model:{clean_url}:{target}"
+
+    from agentecom.core.redis_client import get_redis_client
+    r = await get_redis_client()
+    if r is not None:
+        try:
+            cached_remote = await r.get(redis_key)
+            if cached_remote:
+                return str(cached_remote)
+        except Exception:
+            pass
+
+    cache_key = (clean_url, target)
+    now = time.monotonic()
+    cached = _ollama_model_cache.get(cache_key)
+    if cached and (now - cached[0]) < ttl:
+        return cached[1]
+
+    resolved = target
+    try:
+        client = get_async_http_client(timeout=1.5)
+        resp = await client.get(f"{clean_url}/api/tags", headers={"User-Agent": "AgentEcom"})
+        if resp.status_code == 200:
+            data = resp.json()
+            installed_full = [m.get("name", "") for m in data.get("models", [])]
+            resolved = _pick_ollama_model(target, installed_full)
+    except Exception:
+        pass
+    _ollama_model_cache[cache_key] = (now, resolved)
+    if r is not None:
+        try:
+            await r.setex(redis_key, max(1, int(ttl)), resolved)
+        except Exception:
+            pass
+    return resolved
 
 
 # ==============================================================================
@@ -616,6 +674,9 @@ async def invoke_chat_model_with_fallback(
         prov_model = model_name if (prov == (requested_provider or "").lower().strip()) else None
 
         try:
+            if prov in ["ollama", "local_ollama"]:
+                b_url = ollama_base_url or getattr(settings, "OLLAMA_BASE_URL", "http://localhost:11434")
+                prov_model = await resolve_ollama_model_async(prov_model, b_url)
             model = create_chat_model(
                 provider=prov,
                 model_name=prov_model,
@@ -636,10 +697,13 @@ async def invoke_chat_model_with_fallback(
             logger.info(f"Fallback cascade: {msg}. Advancing to next provider...")
             continue
 
+        breaker = get_circuit_breaker(prov)
         try:
+            await breaker.check_async()
             model_to_call = model.bind_tools(tools) if tools else model
             resp = await model_to_call.ainvoke(messages)
-            
+            await breaker.record_success_async()
+
             is_fallback = (prov != candidates[0])
             fallback_reason = (
                 f"Primary provider '{candidates[0]}' failed ({'; '.join(failure_reasons)}). Fell back to '{prov}'."
@@ -654,7 +718,13 @@ async def invoke_chat_model_with_fallback(
                 "fallback_reason": fallback_reason,
                 "cascade_attempted": attempted
             }
+        except CircuitOpenError as ce:
+            msg = str(ce)
+            failure_reasons.append(msg)
+            logger.warning(f"Fallback cascade: {msg}. Advancing to next provider...")
+            continue
         except Exception as e:
+            await breaker.record_failure_async()
             err_msg = str(e).splitlines()[0][:140]
             msg = f"{prov} execution error: {err_msg}"
             failure_reasons.append(msg)

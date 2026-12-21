@@ -12,6 +12,8 @@ from typing import Dict, Any, List, Optional
 import httpx
 
 from agentecom.config import settings
+from agentecom.core.http_client import get_async_http_client
+from agentecom.core.resilience import get_circuit_breaker
 
 logger = logging.getLogger("agentecom.shopify")
 
@@ -73,26 +75,34 @@ class ShopifyClient:
     async def execute_graphql(self, query: str, variables: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """
         Execute a GraphQL query or mutation against Shopify Admin GraphQL API.
+        Protected by pooled keep-alive httpx.AsyncClient and circuit breaker.
         """
+        breaker = get_circuit_breaker("shopify")
+        await breaker.check_async()
         url = f"{self.admin_base_url}/graphql.json"
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
+        client = get_async_http_client(timeout=self.timeout)
+        try:
             resp = await client.post(
                 url,
                 headers=self.headers,
                 json={"query": query, "variables": variables or {}}
             )
             resp.raise_for_status()
+            await breaker.record_success_async()
             return resp.json()
+        except Exception:
+            await breaker.record_failure_async()
+            raise
 
     async def fetch_shop(self) -> Dict[str, Any]:
         """
         Fetch details for the connected shop.
         """
         url = f"{self.admin_base_url}/shop.json"
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
-            resp = await client.get(url, headers=self.headers)
-            resp.raise_for_status()
-            return resp.json().get("shop", {})
+        client = get_async_http_client(timeout=self.timeout)
+        resp = await client.get(url, headers=self.headers)
+        resp.raise_for_status()
+        return resp.json().get("shop", {})
 
     async def fetch_products(self, limit: int = 50, since_id: Optional[int] = None) -> List[Dict[str, Any]]:
         """
@@ -103,22 +113,22 @@ class ShopifyClient:
         if since_id:
             params["since_id"] = since_id
 
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
-            resp = await client.get(url, headers=self.headers, params=params)
-            resp.raise_for_status()
-            return resp.json().get("products", [])
+        client = get_async_http_client(timeout=self.timeout)
+        resp = await client.get(url, headers=self.headers, params=params)
+        resp.raise_for_status()
+        return resp.json().get("products", [])
 
     async def fetch_product(self, product_id: int) -> Optional[Dict[str, Any]]:
         """
         Fetch a single product by ID.
         """
         url = f"{self.admin_base_url}/products/{product_id}.json"
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
-            resp = await client.get(url, headers=self.headers)
-            if resp.status_code == 404:
-                return None
-            resp.raise_for_status()
-            return resp.json().get("product")
+        client = get_async_http_client(timeout=self.timeout)
+        resp = await client.get(url, headers=self.headers)
+        if resp.status_code == 404:
+            return None
+        resp.raise_for_status()
+        return resp.json().get("product")
 
     async def fetch_orders(
         self,
@@ -134,33 +144,32 @@ class ShopifyClient:
         if customer_email:
             params["email"] = customer_email
 
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
-            resp = await client.get(url, headers=self.headers, params=params)
-            resp.raise_for_status()
-            return resp.json().get("orders", [])
+        client = get_async_http_client(timeout=self.timeout)
+        resp = await client.get(url, headers=self.headers, params=params)
+        resp.raise_for_status()
+        return resp.json().get("orders", [])
 
     async def fetch_order(self, order_id_or_number: str) -> Optional[Dict[str, Any]]:
         """
         Fetch order by ID or order name (e.g. '#1001').
         """
         clean_id = str(order_id_or_number).strip().lstrip("#")
-        
+        client = get_async_http_client(timeout=self.timeout)
+
         # If numeric, query direct ID
         if clean_id.isdigit():
             url = f"{self.admin_base_url}/orders/{clean_id}.json"
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                resp = await client.get(url, headers=self.headers)
-                if resp.status_code == 200:
-                    return resp.json().get("order")
+            resp = await client.get(url, headers=self.headers)
+            if resp.status_code == 200:
+                return resp.json().get("order")
 
         # Otherwise query by name parameter
         url = f"{self.admin_base_url}/orders.json"
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
-            resp = await client.get(url, headers=self.headers, params={"name": f"#{clean_id}", "status": "any"})
-            if resp.status_code == 200:
-                orders = resp.json().get("orders", [])
-                if orders:
-                    return orders[0]
+        resp = await client.get(url, headers=self.headers, params={"name": f"#{clean_id}", "status": "any"})
+        if resp.status_code == 200:
+            orders = resp.json().get("orders", [])
+            if orders:
+                return orders[0]
         return None
 
     async def cancel_order(
@@ -179,10 +188,10 @@ class ShopifyClient:
             "email": email_customer,
             "restock": restock
         }
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
-            resp = await client.post(url, headers=self.headers, json=payload)
-            resp.raise_for_status()
-            return resp.json().get("order", {})
+        client = get_async_http_client(timeout=self.timeout)
+        resp = await client.post(url, headers=self.headers, json=payload)
+        resp.raise_for_status()
+        return resp.json().get("order", {})
 
     def generate_cart_permalink(self, items: List[Dict[str, Any]]) -> str:
         """

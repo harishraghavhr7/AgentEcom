@@ -9,7 +9,41 @@ from agentecom.db.seed import seed_database, SAMPLE_PRODUCTS
 from agentecom.core.cache import cache
 from agentecom.search.hybrid import hybrid_engine
 from agentecom.config import settings
+from agentecom.core.auth import create_access_token
 from agentecom.api.main import app
+
+TEST_AUTH_SECRET = "test-auth-secret-key-for-pytest-only-32bytes"
+TEST_MERCHANT_API_KEY = "test-merchant-api-key"
+TEST_WEBHOOK_SECRET = "test-webhook-secret"
+TEST_MCP_API_KEY = "test-mcp-api-key"
+TEST_SHOPIFY_SECRET = "test-shopify-webhook-secret"
+
+@pytest.fixture(autouse=True)
+def configure_test_security(monkeypatch):
+    """Configure deterministic security secrets for automated tests."""
+    monkeypatch.setattr(settings, "AUTH_SECRET_KEY", TEST_AUTH_SECRET)
+    monkeypatch.setattr(settings, "MERCHANT_API_KEY", TEST_MERCHANT_API_KEY)
+    monkeypatch.setattr(settings, "WEBHOOK_SECRET", TEST_WEBHOOK_SECRET)
+    monkeypatch.setattr(settings, "MCP_API_KEY", TEST_MCP_API_KEY)
+    monkeypatch.setattr(settings, "SHOPIFY_API_SECRET", TEST_SHOPIFY_SECRET)
+
+@pytest.fixture
+def customer_headers():
+    token = create_access_token(user_id="user_alice", role="customer", secret=TEST_AUTH_SECRET)
+    return {"Authorization": f"Bearer {token}"}
+
+@pytest.fixture
+def other_customer_headers():
+    token = create_access_token(user_id="user_bob", role="customer", secret=TEST_AUTH_SECRET)
+    return {"Authorization": f"Bearer {token}"}
+
+@pytest.fixture
+def merchant_headers():
+    return {"X-API-Key": TEST_MERCHANT_API_KEY}
+
+@pytest.fixture
+def mcp_headers():
+    return {"X-API-Key": TEST_MCP_API_KEY}
 
 @pytest.fixture(autouse=True)
 def force_testing_local_fallback(monkeypatch):

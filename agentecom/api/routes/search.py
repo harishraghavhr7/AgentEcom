@@ -35,7 +35,7 @@ async def search_catalog(
         )
         return {"query": q, "mode": "bm25", "results_count": len(results), "products": results}
     elif mode == "dense":
-        results = hybrid_engine.search_dense_only(
+        results = await hybrid_engine.search_dense_only_async(
             query=q,
             top_k=limit,
             category=category,

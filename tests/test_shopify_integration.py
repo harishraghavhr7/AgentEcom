@@ -137,14 +137,20 @@ async def test_shopify_catalog_sync_and_hybrid_search(test_db_session):
 
 @pytest.mark.asyncio
 async def test_shopify_products_webhook_endpoint(async_client: AsyncClient, test_db_session):
-    # Post webhook
+    raw_body = json.dumps(MOCK_SHOPIFY_PRODUCT).encode("utf-8")
+    digest = hmac.new(settings.SHOPIFY_API_SECRET.encode("utf-8"), raw_body, hashlib.sha256).digest()
+    valid_hmac = base64.b64encode(digest).decode("utf-8")
+
+    # Post signed webhook
     headers = {
+        "Content-Type": "application/json",
         "X-Shopify-Topic": "products/update",
-        "X-Shopify-Shop-Domain": "test-store.myshopify.com"
+        "X-Shopify-Shop-Domain": "test-store.myshopify.com",
+        "X-Shopify-Hmac-Sha256": valid_hmac,
     }
     response = await async_client.post(
         "/webhooks/shopify/products",
-        json=MOCK_SHOPIFY_PRODUCT,
+        content=raw_body,
         headers=headers
     )
     assert response.status_code == 200

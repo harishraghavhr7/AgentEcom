@@ -11,7 +11,7 @@ async def test_check_inventory(test_db_session):
     assert inv["NON-EXISTENT"]["in_stock"] is False
 
 @pytest.mark.asyncio
-async def test_tools_api_endpoint(async_client: AsyncClient):
+async def test_tools_api_endpoint(async_client: AsyncClient, customer_headers):
     # Test tool schema retrieval
     res_schema = await async_client.get("/api/v1/tools/schema")
     assert res_schema.status_code == 200
@@ -24,6 +24,7 @@ async def test_tools_api_endpoint(async_client: AsyncClient):
     # Test dynamic execution
     exec_res = await async_client.post(
         "/api/v1/tools/execute",
+        headers=customer_headers,
         json={
             "tool_name": "search_products",
             "arguments": {"query": "warm knit sweater", "limit": 2}

@@ -1,0 +1,225 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  REGISTRY: ghcr.io
+  KUBE_NAMESPACE: ${{ vars.KUBE_NAMESPACE || 'agentecom' }}
+
+jobs:
+  # ============================================================================
+  # 1. CI Job: Install dependencies, run fast gates, then full test suite
+  # ============================================================================
+  ci:
+    name: Test & Security Gates
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Cache pip packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ hashFiles('requirements.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-
+
+      - name: Cache HuggingFace models
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: ${{ runner.os }}-hf-all-MiniLM-L6-v2
+          restore-keys: |
+            ${{ runner.os }}-hf-
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run fast security, outbox, and integrity gates
+        run: |
+          pytest tests/test_p0_security.py tests/test_outbox.py tests/test_p2_integrity.py tests/test_prod_blockers.py -v
+
+      - name: Run full test suite
+        run: |
+          pytest tests/ -v
+
+  # ============================================================================
+  # 2. Build, Scan & Push Job: Parallel multi-stage Docker builds on main
+  # ============================================================================
+  build-and-push:
+    name: Build, Scan & Push (${{ matrix.service }})
+    needs: ci
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [api, mcp, worker]
+
+    outputs:
+      image_tag: ${{ github.sha }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set lowercase image name
+        id: image
+        run: |
+          OWNER_LOWER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          echo "name=${{ env.REGISTRY }}/${OWNER_LOWER}/agentecom-${{ matrix.service }}" >> "$GITHUB_OUTPUT"
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.image.outputs.name }}
+          tags: |
+            type=sha,prefix=,format=long
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build image locally for vulnerability scanning
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.${{ matrix.service }}
+          load: true
+          push: false
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+
+      - name: Scan image with Trivy before push
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ steps.image.outputs.name }}:${{ github.sha }}
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH
+
+      - name: Push scanned image to GHCR
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.${{ matrix.service }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.service }}
+
+  # ============================================================================
+  # 3. CD Job: Pre-deploy Alembic migration Job + rolling Kubernetes deployment
+  # ============================================================================
+  deploy:
+    name: Deploy to Kubernetes
+    needs: build-and-push
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Kubernetes cluster configuration
+        id: kube-check
+        env:
+          KUBE_CONFIG_DATA: ${{ secrets.KUBE_CONFIG_DATA }}
+        run: |
+          if [ -z "$KUBE_CONFIG_DATA" ]; then
+            echo "::warning::KUBE_CONFIG_DATA secret is not configured. Skipping Kubernetes migration and rollout."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up kubectl
+        if: steps.kube-check.outputs.enabled == 'true'
+        uses: azure/setup-kubectl@v4
+
+      - name: Configure kubeconfig
+        if: steps.kube-check.outputs.enabled == 'true'
+        env:
+          KUBE_CONFIG_DATA: ${{ secrets.KUBE_CONFIG_DATA }}
+        run: |
+          mkdir -p "$HOME/.kube"
+          echo "$KUBE_CONFIG_DATA" | base64 -d > "$HOME/.kube/config"
+          chmod 600 "$HOME/.kube/config"
+
+      - name: Compute lowercase image prefix
+        if: steps.kube-check.outputs.enabled == 'true'
+        id: img
+        run: |
+          OWNER_LOWER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          echo "prefix=${{ env.REGISTRY }}/${OWNER_LOWER}" >> "$GITHUB_OUTPUT"
+
+      - name: Run pre-deploy Alembic migration Job
+        if: steps.kube-check.outputs.enabled == 'true'
+        run: |
+          JOB_NAME="agentecom-db-migrate-${GITHUB_SHA::12}"
+          API_IMAGE="${{ steps.img.outputs.prefix }}/agentecom-api:${{ github.sha }}"
+
+          kubectl -n "${{ env.KUBE_NAMESPACE }}" delete job "$JOB_NAME" --ignore-not-found
+
+          sed \
+            -e "s|__JOB_NAME__|${JOB_NAME}|g" \
+            -e "s|__API_IMAGE__|${API_IMAGE}|g" \
+            ops/k8s/migration-job.yaml | kubectl -n "${{ env.KUBE_NAMESPACE }}" apply -f -
+
+          kubectl -n "${{ env.KUBE_NAMESPACE }}" wait \
+            --for=condition=complete \
+            --timeout=180s \
+            "job/${JOB_NAME}"
+
+      - name: Update Deployment images and wait for rollout
+        if: steps.kube-check.outputs.enabled == 'true'
+        run: |
+          PREFIX="${{ steps.img.outputs.prefix }}"
+          TAG="${{ github.sha }}"
+
+          kubectl -n "${{ env.KUBE_NAMESPACE }}" set image deployment/agentecom-api \
+            api="${PREFIX}/agentecom-api:${TAG}"
+          kubectl -n "${{ env.KUBE_NAMESPACE }}" set image deployment/agentecom-mcp \
+            mcp="${PREFIX}/agentecom-mcp:${TAG}"
+          kubectl -n "${{ env.KUBE_NAMESPACE }}" set image deployment/agentecom-worker \
+            worker="${PREFIX}/agentecom-worker:${TAG}"
+
+          kubectl -n "${{ env.KUBE_NAMESPACE }}" rollout status deployment/agentecom-api --timeout=180s
+          kubectl -n "${{ env.KUBE_NAMESPACE }}" rollout status deployment/agentecom-mcp --timeout=180s
+          kubectl -n "${{ env.KUBE_NAMESPACE }}" rollout status deployment/agentecom-worker --timeout=180s

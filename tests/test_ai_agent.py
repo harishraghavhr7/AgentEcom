@@ -48,7 +48,7 @@ async def test_langgraph_agent_multi_turn_shopping_flow(test_db_session):
     assert len(res5["cart"]) == 0  # Cart cleared on success
 
 @pytest.mark.asyncio
-async def test_agent_api_endpoints(async_client: AsyncClient, test_db_session):
+async def test_agent_api_endpoints(async_client: AsyncClient, test_db_session, customer_headers):
     # Test POST /api/v1/agent/chat
     session_id = f"api_lg_sess_{uuid.uuid4().hex[:8]}"
     chat_payload = {
@@ -56,7 +56,7 @@ async def test_agent_api_endpoints(async_client: AsyncClient, test_db_session):
         "session_id": session_id,
         "llm_provider": "local"
     }
-    res = await async_client.post("/api/v1/agent/chat", json=chat_payload)
+    res = await async_client.post("/api/v1/agent/chat", json=chat_payload, headers=customer_headers)
     assert res.status_code == 200
     data = res.json()
     assert "reply" in data
@@ -71,12 +71,12 @@ async def test_agent_api_endpoints(async_client: AsyncClient, test_db_session):
         "llm_provider": "ollama",
         "ollama_base_url": "http://localhost:11434"
     }
-    ollama_res = await async_client.post("/api/v1/agent/chat", json=ollama_payload)
+    ollama_res = await async_client.post("/api/v1/agent/chat", json=ollama_payload, headers=customer_headers)
     assert ollama_res.status_code == 200
     assert "reply" in ollama_res.json()
 
     # Test GET /api/v1/agent/sessions/{session_id}
-    sess_res = await async_client.get(f"/api/v1/agent/sessions/{session_id}")
+    sess_res = await async_client.get(f"/api/v1/agent/sessions/{session_id}", headers=customer_headers)
     assert sess_res.status_code == 200
     sess_data = sess_res.json()
     assert sess_data["session_id"] == session_id

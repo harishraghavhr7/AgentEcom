@@ -1,0 +1,34 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: __JOB_NAME__
+  labels:
+    app.kubernetes.io/name: agentecom
+    app.kubernetes.io/component: db-migrate
+spec:
+  backoffLimit: 1
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: agentecom
+        app.kubernetes.io/component: db-migrate
+    spec:
+      restartPolicy: Never
+      imagePullSecrets:
+        - name: ghcr-pull-secret
+      containers:
+        - name: migrate
+          image: __API_IMAGE__
+          imagePullPolicy: IfNotPresent
+          command: ["alembic", "upgrade", "head"]
+          envFrom:
+            - configMapRef:
+                name: agentecom-config
+            - secretRef:
+                name: agentecom-secrets
+          env:
+            - name: AUTO_INIT_DB
+              value: "false"
+            - name: AUTO_SEED_DB
+              value: "false"

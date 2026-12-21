@@ -1,6 +1,7 @@
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from typing import Dict, Any, List
 from pydantic import BaseModel, Field
+from agentecom.core.auth import AuthPrincipal, get_current_user
 from agentecom.tools.commerce import (
     tool_search_products,
     tool_get_product,
@@ -54,8 +55,11 @@ async def get_tool_schemas():
     return {"tools": AGENT_TOOL_DEFINITIONS}
 
 @router.post("/execute")
-async def execute_tool(request: ToolExecuteRequest):
-    """Execute a commerce tool dynamically."""
+async def execute_tool(
+    request: ToolExecuteRequest,
+    principal: AuthPrincipal = Depends(get_current_user),
+):
+    """Execute a commerce tool dynamically under the authenticated caller's identity."""
     name = request.tool_name
     args = request.arguments
 
@@ -80,14 +84,16 @@ async def execute_tool(request: ToolExecuteRequest):
         return await tool_create_checkout_session(
             items=items_dict,
             idempotency_key=parsed.idempotency_key,
-            ttl_minutes=parsed.ttl_minutes
+            ttl_minutes=parsed.ttl_minutes,
+            user_id=principal.user_id,
         )
     elif name == "confirm_checkout":
         parsed = ConfirmCheckoutInput(**args)
         return await tool_confirm_checkout(
             session_id=parsed.session_id,
             idempotency_key=parsed.idempotency_key,
-            customer_email=parsed.customer_email
+            customer_email=parsed.customer_email,
+            user_id=principal.user_id,
         )
     else:
         raise HTTPException(status_code=404, detail=f"Tool '{name}' not found.")

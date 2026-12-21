@@ -115,7 +115,7 @@ async def test_mcp_client_in_memory():
     assert "cs_test_123" in prompt["messages"][0]["content"]["text"]
 
 @pytest.mark.asyncio
-async def test_mcp_fastapi_endpoints(async_client: AsyncClient):
+async def test_mcp_fastapi_endpoints(async_client: AsyncClient, mcp_headers):
     # Health endpoint
     h_res = await async_client.get("/mcp/health")
     assert h_res.status_code == 200
@@ -129,23 +129,24 @@ async def test_mcp_fastapi_endpoints(async_client: AsyncClient):
     assert "mcp_server" in v1_res.json()
 
     # Tools endpoint
-    t_res = await async_client.get("/mcp/tools")
+    t_res = await async_client.get("/mcp/tools", headers=mcp_headers)
     assert t_res.status_code == 200
     assert len(t_res.json()["tools"]) >= 10
 
     # Prompts endpoint
-    p_res = await async_client.get("/mcp/prompts")
+    p_res = await async_client.get("/mcp/prompts", headers=mcp_headers)
     assert p_res.status_code == 200
     assert len(p_res.json()["prompts"]) >= 3
 
     # Resources endpoint
-    r_res = await async_client.get("/mcp/resources")
+    r_res = await async_client.get("/mcp/resources", headers=mcp_headers)
     assert r_res.status_code == 200
     assert len(r_res.json()["resources"]) >= 3
 
     # JSON-RPC endpoint POST /mcp/rpc
     rpc_res = await async_client.post(
         "/mcp/rpc",
+        headers=mcp_headers,
         json={
             "id": 99,
             "method": "tools/call",

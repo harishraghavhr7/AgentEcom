@@ -55,7 +55,7 @@
             overflow: hidden;
             z-index: 999999;
             border: 1px solid #1e293b;
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
         }
         #agentecom-window.open {
             display: flex;
@@ -174,18 +174,20 @@
     win.id = 'agentecom-window';
     win.innerHTML = `
         <div class="agentecom-header">
-            <div style="display:flex; align-items:center; gap:8px;">
-                <span style="font-size:18px;">🛍️</span>
+            <div style="display:flex; align-items:center; gap:10px;">
+                <div style="width:28px; height:28px; border-radius:7px; background:rgba(99,102,241,0.2); border:1px solid rgba(99,102,241,0.4); display:flex; align-items:center; justify-content:center; color:#818cf8;">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2 3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4Z"/><path d="M3 6h18"/><path d="M16 10a4 4 0 0 1-8 0"/></svg>
+                </div>
                 <div>
-                    <div style="font-weight:600; font-size:13.5px;">Shopping Assistant</div>
+                    <div style="font-weight:600; font-size:13.5px; letter-spacing:-0.01em;">Shopping Concierge</div>
                     <div style="font-size:10.5px; color:#94a3b8;">${SHOP_DOMAIN}</div>
                 </div>
             </div>
-            <button id="agentecom-close-btn" style="background:none; border:none; color:#94a3b8; font-size:18px; cursor:pointer;">&times;</button>
+            <button id="agentecom-close-btn" style="background:none; border:none; color:#94a3b8; font-size:18px; cursor:pointer;" aria-label="Close chat">&times;</button>
         </div>
         <div class="agentecom-messages" id="agentecom-messages">
             <div class="agentecom-msg agentecom-msg-agent">
-                Hi! 👋 I'm your AI shopping assistant for <strong>${SHOP_DOMAIN}</strong>. Ask me anything about products, sizes, tracking, or returns!
+                Welcome to <strong>${SHOP_DOMAIN}</strong>. I can assist you with real-time stock availability, sizing, order status, or cart checkout.
             </div>
         </div>
         <div class="agentecom-input-bar">
@@ -253,8 +255,14 @@
                 const link = cs.checkout_url || `https://${SHOP_DOMAIN}/cart`;
                 replyHtml += `
                     <div class="agentecom-card">
-                        <div style="font-weight:600; color:#38bdf8;">🛒 Checkout Ready: $${cs.total_amount.toFixed(2)}</div>
-                        <a href="${link}" target="_blank" class="agentecom-checkout-btn">👉 Complete Secure Checkout</a>
+                        <div style="font-weight:600; color:#38bdf8; display:flex; align-items:center; gap:6px;">
+                            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="21" r="1"/><circle cx="19" cy="21" r="1"/><path d="M2.05 2.05h2l2.66 12.42a2 2 0 0 0 2 1.58h9.78a2 2 0 0 0 1.95-1.57l1.65-7.43H5.12"/></svg>
+                            Checkout Ready: $${cs.total_amount.toFixed(2)}
+                        </div>
+                        <a href="${link}" target="_blank" class="agentecom-checkout-btn" style="display:inline-flex; align-items:center; justify-content:center; gap:6px;">
+                            Complete Secure Checkout
+                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
+                        </a>
                     </div>
                 `;
             }

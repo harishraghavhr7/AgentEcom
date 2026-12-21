@@ -154,40 +154,7 @@ def extract_json_tool_calls(content: str) -> List[Dict[str, Any]]:
     return tool_calls
 
 
-def resolve_ollama_model(preferred_model: Optional[str], base_url: str) -> str:
-    """
-    Checks if preferred_model is installed in Ollama; if not, falls back to an available installed model.
-    """
-    target = preferred_model or getattr(settings, "OLLAMA_MODEL_NAME", "llama3.2")
-    try:
-        import urllib.request
-        clean_url = base_url.rstrip("/")
-        req = urllib.request.Request(f"{clean_url}/api/tags", headers={"User-Agent": "AgentEcom"})
-        with urllib.request.urlopen(req, timeout=1.5) as resp:
-            data = json.loads(resp.read().decode())
-            installed_full = [m.get("name", "") for m in data.get("models", [])]
-            installed_short = [m.split(":")[0] for m in installed_full]
-
-            # 1. Check for exact or prefix match with target
-            for name in installed_full:
-                if name == target or name.startswith(f"{target}:"):
-                    return name
-            for name in installed_short:
-                if name == target:
-                    return target
-
-            # 2. Check for installed tool-capable models in priority order
-            for candidate in ["llama3.2", "llama3.1", "mistral", "qwen2.5", "llama3"]:
-                for full_name in installed_full:
-                    if candidate in full_name.lower():
-                        return full_name
-
-            # 3. If any model is installed, use the first one
-            if installed_full:
-                return installed_full[0]
-    except Exception:
-        pass
-    return target
+from agentecom.agent.providers import resolve_ollama_model, resolve_ollama_model_async  # noqa: F401
 
 
 def get_llm_model(
@@ -239,6 +206,21 @@ async def input_guardrail_node(state: AgentState) -> Dict[str, Any]:
 
     for pat in injection_patterns:
         if re.search(pat, low):
+            from agentecom.core.kafka_producer import TOPIC_SECURITY_AUDIT, emit_telemetry_event
+
+            actor = str(state.get("user_id") or state.get("session_id") or "unknown")
+            await emit_telemetry_event(
+                topic=TOPIC_SECURITY_AUDIT,
+                partition_key=actor,
+                event_type="security.prompt_injection_blocked",
+                aggregate_id=actor,
+                payload={
+                    "user_id": state.get("user_id"),
+                    "session_id": state.get("session_id"),
+                    "flag": "PROMPT_INJECTION_BLOCKED",
+                    "reason": "Security Guardrail blocked prompt injection or unauthorized system override.",
+                },
+            )
             return {
                 "security_flag": "PROMPT_INJECTION_BLOCKED",
                 "security_reason": "Security Guardrail blocked prompt injection or unauthorized system override.",

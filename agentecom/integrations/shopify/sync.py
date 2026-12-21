@@ -16,6 +16,7 @@ from agentecom.db.models import Product, Inventory
 from agentecom.search.hybrid import HybridSearchEngine
 from agentecom.tools.commerce import hybrid_engine
 from agentecom.core.cache import cache
+from agentecom.core.outbox import enqueue_outbox_event
 from agentecom.integrations.shopify.client import ShopifyClient, shopify_client
 
 logger = logging.getLogger("agentecom.shopify_sync")
@@ -99,6 +100,7 @@ class ShopifyCatalogSync:
             attributes = {
                 "shopify_product_id": prod_id,
                 "shopify_variant_id": var_id,
+                "shopify_inventory_item_id": v.get("inventory_item_id"),
                 "vendor": vendor,
                 "tags": tags_list,
                 "variant_title": var_title,
@@ -173,6 +175,29 @@ class ShopifyCatalogSync:
                         reserved_count=0
                     )
                     db.add(inv)
+
+                # Transactional outbox event written atomically with Shopify upsert
+                enqueue_outbox_event(
+                    db=db,
+                    aggregate_type="product",
+                    aggregate_id=sku,
+                    event_type="product.upserted",
+                    payload={
+                        "product_id": prod.id,
+                        "sku": sku,
+                        "category": prod.category,
+                        "price": prod.price,
+                        "stock": rec["stock"],
+                        "source": "shopify_sync",
+                    },
+                )
+                enqueue_outbox_event(
+                    db=db,
+                    aggregate_type="product",
+                    aggregate_id=sku,
+                    event_type="cache.invalidate",
+                    payload={"skus": [sku], "categories": [prod.category]},
+                )
 
             await db.commit()
 

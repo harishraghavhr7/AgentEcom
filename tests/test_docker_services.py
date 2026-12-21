@@ -8,7 +8,7 @@ from agentecom.db.seed import seed_database
 from agentecom.search.worker import index_worker
 
 @pytest.mark.asyncio
-async def test_mcp_standalone_service_endpoints(test_db_session):
+async def test_mcp_standalone_service_endpoints(test_db_session, mcp_headers):
     """
     Validates that the dedicated FastMCP container service boots cleanly
     and serves the MCP protocol (health, discovery, tools, resources, prompts).
@@ -33,7 +33,7 @@ async def test_mcp_standalone_service_endpoints(test_db_session):
         assert "get_product_details" in info_data["capabilities"]["tools"]
 
         # 3. Direct MCP Tools listing endpoint
-        tools_resp = await client.get("/tools")
+        tools_resp = await client.get("/tools", headers=mcp_headers)
         assert tools_resp.status_code == 200
         tools_data = tools_resp.json()
         assert len(tools_data["tools"]) >= 10
@@ -42,7 +42,7 @@ async def test_mcp_standalone_service_endpoints(test_db_session):
         assert "get_product_details" in tool_names
 
         # 4. Direct MCP Resources listing endpoint
-        res_resp = await client.get("/resources")
+        res_resp = await client.get("/resources", headers=mcp_headers)
         assert res_resp.status_code == 200
         res_data = res_resp.json()
         uris = [r["uri"] for r in res_data["resources"]]

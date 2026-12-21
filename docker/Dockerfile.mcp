@@ -1,38 +1,58 @@
 # ==============================================================================
-# AgentEcom — Dedicated FastMCP Server Microservice
+# AgentEcom — Dedicated FastMCP Server Microservice (Hardened Multi-Stage)
 # Exposes Model Context Protocol (v2024-11-05) via SSE and JSON-RPC
 # ==============================================================================
-FROM python:3.11-slim AS base
+FROM python:3.11-slim AS builder
 
-ENV PYTHONUNBUFFERED=1 \
-    PYTHONDONTWRITEBYTECODE=1 \
+ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
-    HF_HUB_OFFLINE=1 \
-    TRANSFORMERS_OFFLINE=1 \
-    DATABASE_URL=sqlite+aiosqlite:////app/data/agentecom.db \
-    MCP_PORT=8001
+    HF_HOME=/opt/hf_cache \
+    SENTENCE_TRANSFORMERS_HOME=/opt/hf_cache
 
-WORKDIR /app
+WORKDIR /build
 
-# Install system dependencies (curl for container healthcheck)
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    curl \
     build-essential \
     && rm -rf /var/lib/apt/lists/*
 
-# Install Python requirements
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir --prefix=/install -r requirements.txt
 
-# Copy application source code
-COPY agentecom/ /app/agentecom/
+RUN PYTHONPATH=/install/lib/python3.11/site-packages \
+    python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2')"
 
-# Create persistent data directory for SQLite & embeddings
-RUN mkdir -p /app/data
+
+FROM python:3.11-slim AS runtime
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    HF_HOME=/opt/hf_cache \
+    SENTENCE_TRANSFORMERS_HOME=/opt/hf_cache \
+    HF_HUB_OFFLINE=1 \
+    TRANSFORMERS_OFFLINE=1 \
+    DATABASE_URL=sqlite+aiosqlite:////app/data/agentecom.db \
+    MCP_PORT=8001 \
+    LOG_FORMAT=json
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system --gid 10001 agentecom \
+    && useradd --system --uid 10001 --gid agentecom --home-dir /app --shell /usr/sbin/nologin agentecom
+
+COPY --from=builder /install /usr/local
+COPY --from=builder /opt/hf_cache /opt/hf_cache
+COPY --chown=agentecom:agentecom agentecom/ /app/agentecom/
+
+RUN mkdir -p /app/data && chown -R agentecom:agentecom /app/data && chmod -R a+rX /opt/hf_cache
+
+USER agentecom
 
 EXPOSE 8001
 
-HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=3 \
-    CMD sh -c "curl -f http://localhost:${PORT:-8001}/health || exit 1"
+HEALTHCHECK --interval=15s --timeout=5s --start-period=30s --retries=3 \
+    CMD sh -c "curl -f http://localhost:${PORT:-8001}/readyz || exit 1"
 
 CMD ["sh", "-c", "uvicorn agentecom.mcp.service:app --host 0.0.0.0 --port ${PORT:-8001}"]

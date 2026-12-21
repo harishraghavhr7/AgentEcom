@@ -1,5 +1,128 @@
 services:
   # ============================================================================
+  # 0a. PostgreSQL + pgvector & Pre-Deploy Alembic Migration Job (Optional 'postgres' profile)
+  #     Enable with: docker-compose --profile postgres up -d
+  #     Set app pod env: DATABASE_URL=postgresql+asyncpg://agentecom:agentecom@postgres:5432/agentecom
+  #                      AUTO_INIT_DB=false AUTO_SEED_DB=false LEGACY_POLLING_ENABLED=false
+  # ============================================================================
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: agentecom-postgres
+    profiles:
+      - postgres
+    restart: unless-stopped
+    environment:
+      - POSTGRES_USER=${POSTGRES_USER:-agentecom}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-agentecom}
+      - POSTGRES_DB=${POSTGRES_DB:-agentecom}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-agentecom} -d ${POSTGRES_DB:-agentecom}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - agentecom-network
+
+  migrate:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.api
+    container_name: agentecom-migrate
+    profiles:
+      - postgres
+    restart: "no"
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      - DATABASE_URL=${POSTGRES_DATABASE_URL:-postgresql+asyncpg://agentecom:agentecom@postgres:5432/agentecom}
+      - AUTO_INIT_DB=false
+      - AUTO_SEED_DB=false
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - agentecom-network
+
+  # ============================================================================
+  # 0. Redis Hot State, Cache, Pub/Sub & Global Controls
+  # ============================================================================
+  redis:
+    image: redis:7-alpine
+    container_name: agentecom-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--save", "60", "1000"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    networks:
+      - agentecom-network
+
+  # ============================================================================
+  # 0b. RabbitMQ Reliable Work Queues, Retries, DLQ & Delayed Jobs
+  # ============================================================================
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    container_name: agentecom-rabbitmq
+    restart: unless-stopped
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    environment:
+      - RABBITMQ_DEFAULT_USER=${RABBITMQ_USER:-agentecom}
+      - RABBITMQ_DEFAULT_PASS=${RABBITMQ_PASS:-agentecom}
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks:
+      - agentecom-network
+
+  # ============================================================================
+  # 0c. Kafka-Compatible Event Streaming (Optional 'streaming' profile)
+  #     Enable with: docker-compose --profile streaming up -d
+  # ============================================================================
+  redpanda:
+    image: docker.redpanda.com/redpandadata/redpanda:v24.2.7
+    container_name: agentecom-redpanda
+    profiles:
+      - streaming
+    restart: unless-stopped
+    command:
+      - redpanda
+      - start
+      - --overprovisioned
+      - --smp=1
+      - --memory=512M
+      - --reserve-memory=0M
+      - --node-id=0
+      - --check=false
+      - --kafka-addr=INTERNAL://0.0.0.0:29092,EXTERNAL://0.0.0.0:9092
+      - --advertise-kafka-addr=INTERNAL://redpanda:29092,EXTERNAL://localhost:9092
+    ports:
+      - "9092:9092"
+    volumes:
+      - redpanda-data:/var/lib/redpanda/data
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -q 'Healthy:.*true'"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks:
+      - agentecom-network
+
+  # ============================================================================
   # 1. Core Commerce API & Web Storefront Service
   # ============================================================================
   agentecom-api:
@@ -12,6 +135,8 @@ services:
       - "8000:8000"
     environment:
       - DATABASE_URL=sqlite+aiosqlite:////app/data/agentecom.db
+      - AUTO_INIT_DB=true
+      - AUTO_SEED_DB=true
       - DEFAULT_LLM_PROVIDER=${DEFAULT_LLM_PROVIDER:-local}
       - GROQ_API_KEY=${GROQ_API_KEY:-}
       - GROQ_MODEL_NAME=${GROQ_MODEL_NAME:-llama-3.3-70b-versatile}
@@ -20,12 +145,29 @@ services:
       - OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
       - OPENROUTER_MODEL_NAME=${OPENROUTER_MODEL_NAME:-meta-llama/llama-3.3-70b-instruct}
       - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      - AUTH_SECRET_KEY=${AUTH_SECRET_KEY:-}
+      - MERCHANT_API_KEY=${MERCHANT_API_KEY:-}
+      - WEBHOOK_SECRET=${WEBHOOK_SECRET:-}
+      - MCP_API_KEY=${MCP_API_KEY:-}
+      - SHOPIFY_API_SECRET=${SHOPIFY_API_SECRET:-}
+      - CORS_ALLOW_ORIGINS=${CORS_ALLOW_ORIGINS:-http://localhost:8000,http://127.0.0.1:8000}
+      - LOG_FORMAT=json
+      - REDIS_URL=${REDIS_URL:-redis://redis:6379/0}
+      - CACHE_BACKEND=${CACHE_BACKEND:-redis}
+      - SESSION_BACKEND=${SESSION_BACKEND:-redis}
+      - SSE_BACKEND=${SSE_BACKEND:-redis}
+      - RATE_LIMIT_BACKEND=${RATE_LIMIT_BACKEND:-redis}
+      - RABBITMQ_URL=${RABBITMQ_URL:-amqp://agentecom:agentecom@rabbitmq:5672/}
+      - JOB_QUEUE_BACKEND=${JOB_QUEUE_BACKEND:-rabbitmq}
       - HF_HUB_OFFLINE=1
       - TRANSFORMERS_OFFLINE=1
     volumes:
       - agentecom-data:/app/data
+    depends_on:
+      redis:
+        condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:8000/api/v1/health || exit 1"]
+      test: ["CMD-SHELL", "curl -f http://localhost:8000/readyz || exit 1"]
       interval: 15s
       timeout: 5s
       retries: 3
@@ -46,16 +188,32 @@ services:
       - "8001:8001"
     environment:
       - DATABASE_URL=sqlite+aiosqlite:////app/data/agentecom.db
+      - AUTO_INIT_DB=false
+      - AUTO_SEED_DB=false
       - MCP_PORT=8001
+      - AUTH_SECRET_KEY=${AUTH_SECRET_KEY:-}
+      - MERCHANT_API_KEY=${MERCHANT_API_KEY:-}
+      - MCP_API_KEY=${MCP_API_KEY:-}
+      - CORS_ALLOW_ORIGINS=${CORS_ALLOW_ORIGINS:-http://localhost:8000,http://127.0.0.1:8000}
+      - LOG_FORMAT=json
+      - REDIS_URL=${REDIS_URL:-redis://redis:6379/0}
+      - CACHE_BACKEND=${CACHE_BACKEND:-redis}
+      - SESSION_BACKEND=${SESSION_BACKEND:-redis}
+      - SSE_BACKEND=${SSE_BACKEND:-redis}
+      - RATE_LIMIT_BACKEND=${RATE_LIMIT_BACKEND:-redis}
+      - RABBITMQ_URL=${RABBITMQ_URL:-amqp://agentecom:agentecom@rabbitmq:5672/}
+      - JOB_QUEUE_BACKEND=${JOB_QUEUE_BACKEND:-rabbitmq}
       - HF_HUB_OFFLINE=1
       - TRANSFORMERS_OFFLINE=1
     volumes:
       - agentecom-data:/app/data
     depends_on:
+      redis:
+        condition: service_healthy
       agentecom-api:
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:8001/health || exit 1"]
+      test: ["CMD-SHELL", "curl -f http://localhost:8001/readyz || exit 1"]
       interval: 15s
       timeout: 5s
       retries: 3
@@ -74,12 +232,25 @@ services:
     restart: unless-stopped
     environment:
       - DATABASE_URL=sqlite+aiosqlite:////app/data/agentecom.db
-      - WORKER_POLL_INTERVAL_SECONDS=30
+      - AUTO_INIT_DB=false
+      - AUTO_SEED_DB=false
+      - WORKER_POLL_INTERVAL_SECONDS=2
+      - OUTBOX_RELAY_SINKS=${OUTBOX_RELAY_SINKS:-local,redis,rabbitmq}
+      - LOG_FORMAT=json
+      - REDIS_URL=${REDIS_URL:-redis://redis:6379/0}
+      - CACHE_BACKEND=${CACHE_BACKEND:-redis}
+      - SESSION_BACKEND=${SESSION_BACKEND:-redis}
+      - SSE_BACKEND=${SSE_BACKEND:-redis}
+      - RATE_LIMIT_BACKEND=${RATE_LIMIT_BACKEND:-redis}
+      - RABBITMQ_URL=${RABBITMQ_URL:-amqp://agentecom:agentecom@rabbitmq:5672/}
+      - JOB_QUEUE_BACKEND=${JOB_QUEUE_BACKEND:-rabbitmq}
       - HF_HUB_OFFLINE=1
       - TRANSFORMERS_OFFLINE=1
     volumes:
       - agentecom-data:/app/data
     depends_on:
+      redis:
+        condition: service_healthy
       agentecom-api:
         condition: service_healthy
     networks:
@@ -115,6 +286,14 @@ services:
 volumes:
   agentecom-data:
     name: agentecom-shared-data
+  redis-data:
+    name: agentecom-redis-data
+  rabbitmq-data:
+    name: agentecom-rabbitmq-data
+  redpanda-data:
+    name: agentecom-redpanda-data
+  postgres-data:
+    name: agentecom-postgres-data
 
 networks:
   agentecom-network:

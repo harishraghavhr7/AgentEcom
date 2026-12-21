@@ -1,6 +1,7 @@
-from fastapi import APIRouter, HTTPException, Header
+from fastapi import APIRouter, Depends, HTTPException, Header
 from typing import Optional, List
 from pydantic import BaseModel, Field
+from agentecom.core.auth import AuthPrincipal, get_current_user
 from agentecom.tools.commerce import tool_create_checkout_session, tool_confirm_checkout, CartItemInput
 
 router = APIRouter(prefix="/checkout", tags=["Checkout Sessions & Orders"])
@@ -17,11 +18,11 @@ class ConfirmSessionRequest(BaseModel):
 async def create_checkout_session(
     payload: CreateSessionRequest,
     idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key"),
-    x_user_id: Optional[str] = Header("default_shopper", alias="X-User-Id")
+    principal: AuthPrincipal = Depends(get_current_user),
 ):
     """
-    Create a short-lived isolated checkout session.
-    Requires Idempotency-Key header or auto-generates if not provided.
+    Create a short-lived isolated checkout session bound to the authenticated caller.
+    Requires verified bearer token or API key; never trusts raw X-User-Id headers.
     """
     if not idempotency_key:
         import uuid
@@ -32,7 +33,7 @@ async def create_checkout_session(
         items=items_list,
         idempotency_key=idempotency_key,
         ttl_minutes=payload.ttl_minutes,
-        user_id=x_user_id
+        user_id=principal.user_id,
     )
 
     if "error" in res:
@@ -43,11 +44,11 @@ async def create_checkout_session(
 async def confirm_checkout(
     payload: ConfirmSessionRequest,
     idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key"),
-    x_user_id: Optional[str] = Header("default_shopper", alias="X-User-Id")
+    principal: AuthPrincipal = Depends(get_current_user),
 ):
     """
     Confirm an isolated checkout session and promote to permanent Order.
-    Protects against duplicate charges and double-fired agent requests.
+    Strictly enforces ownership using the verified authenticated identity.
     """
     if not idempotency_key:
         raise HTTPException(status_code=400, detail="Idempotency-Key header is required for checkout confirmation.")
@@ -56,7 +57,7 @@ async def confirm_checkout(
         session_id=payload.session_id,
         idempotency_key=idempotency_key,
         customer_email=payload.customer_email,
-        user_id=x_user_id
+        user_id=principal.user_id,
     )
 
     if "error" in res:
