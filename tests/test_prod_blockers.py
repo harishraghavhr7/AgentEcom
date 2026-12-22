@@ -5,6 +5,7 @@ Regression tests verifying all 5 critical production blockers are closed:
 3. PostgreSQL Alembic sync driver dependency (`psycopg2-binary`) & URL conversion helper.
 4. Fail-fast production auth secret validation (`validate_production_secrets`).
 5. Kafka compacted embeddings hydration + continuous consumer wiring in `main.py` / `service.py` + `RUN_EMBEDDED_WORKER`.
+6. Patched versions of Python packages flagged by the container vulnerability scan.
 """
 
 import json
@@ -24,6 +25,12 @@ from agentecom.core.rabbitmq import (
     stop_consumers,
 )
 from agentecom.search.worker import index_worker, register_order_handler
+
+
+def test_container_scan_dependencies_are_patched():
+    reqs = Path("requirements.txt").read_text(encoding="utf-8")
+    assert "jaraco.context>=6.1.0" in reqs
+    assert "wheel>=0.46.2" in reqs
 
 
 @pytest.mark.asyncio
